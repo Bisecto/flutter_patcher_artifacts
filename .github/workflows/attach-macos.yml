@@ -1,0 +1,77 @@
+name: Attach the macOS gen_snapshot
+
+# Hosted macOS runner: merges a macos-arm64 gen_snapshot bundle built by
+# "Build iOS engine and macOS gen_snapshot" into an Android engine release the
+# maintainer staged as rel-<version>.tar on a draft release, records the
+# pairing result, and keeps the merged release as a workflow artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_tag:
+        description: Draft release holding rel-<version>.tar for each version
+        required: true
+        type: string
+      bundles:
+        description: JSON object mapping each Flutter version to the run id that built its macOS gen_snapshot
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          BUNDLES: ${{ inputs.bundles }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          bundles = json.loads(os.environ['BUNDLES'])
+          assert bundles and all(re.fullmatch(r'\d+\.\d+\.\d+', v) and re.fullmatch(r'\d+', str(r)) for v, r in bundles.items())
+          include = [{'flutter_version': v, 'run': str(r)} for v, r in bundles.items()]
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('matrix=' + json.dumps({'include': include}) + '\n')
+          PY
+
+  attach:
+    needs: versions
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write # a draft release is readable only with write access
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      FLUTTER_VERSION: ${{ matrix.flutter_version }}
+      BUNDLE_RUN: ${{ matrix.run }}
+      STAGING_TAG: ${{ inputs.staging_tag }}
+      FLUTTER_PATCHER_ENGINE_HOME: /Users/runner/fpe
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Fetch the staged release and the bundle
+        run: |
+          mkdir "$RUNNER_TEMP/stage" "$RUNNER_TEMP/release"
+          gh release download "$STAGING_TAG" --pattern "rel-$FLUTTER_VERSION.tar" --dir "$RUNNER_TEMP/stage"
+          tar -xf "$RUNNER_TEMP/stage/rel-$FLUTTER_VERSION.tar" -C "$RUNNER_TEMP/release"
+          gh run download "$BUNDLE_RUN" --name "gen-snapshot-macos-arm64-$FLUTTER_VERSION-$BUNDLE_RUN-1" --dir "$RUNNER_TEMP/bundle"
+      - name: Attach and pair on a device when one is connected
+        run: |
+          python3 engine/scripts/host_snapshot.py attach "$RUNNER_TEMP/release" "$RUNNER_TEMP/bundle"
+          python3 engine/scripts/artifacts.py validate "$RUNNER_TEMP/release" --publishable
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: engine-${{ matrix.flutter_version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 14
