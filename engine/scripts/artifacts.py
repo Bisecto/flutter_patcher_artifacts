@@ -319,45 +319,73 @@ def snapshot_record(manifest, host):
 
 
 def package(build_dir, identity_path, directory):
-    """Primary-host packaging: engine jar, embedding jar and linux-x64 gen_snapshot."""
+    """Package both Android engine ABIs and their primary-host AOT compilers."""
     build_dir, directory = Path(build_dir), Path(directory)
     identity = read_json(identity_path)
     require(identity.get('build_completed') is True, 'build has not completed')
     require(not directory.exists() or not any(directory.iterdir()), 'output directory is not empty')
     directory.mkdir(parents=True, exist_ok=True)
     host = hosts.PRIMARY
-    engine = build_dir / 'lib.stripped/libflutter.so'
-    embedding = build_dir / 'flutter_embedding_release.jar'
-    snapshot = build_dir / hosts.GEN_SNAPSHOT_BUILD[host][1]
-    sources = {'engine': engine, 'embedding': embedding, 'gen_snapshot': snapshot}
-    require(identity.get('output_sha256') == {key: sha256(path) for key, path in sources.items()},
-            'build outputs changed since successful build')
+    outputs = identity.get('output_sha256', {})
+    require(isinstance(outputs.get('by_abi'), dict), 'missing per-ABI build output hashes')
+    abi_targets = {'armeabi-v7a': 'arm', 'arm64-v8a': 'arm64'}
+    for abi, target in abi_targets.items():
+        out = build_dir / f'android_release_{target}'
+        expected = outputs['by_abi'].get(abi)
+        require(isinstance(expected, dict), f'missing {abi} build hashes')
+        sources = {
+            'engine': out / 'lib.stripped/libflutter.so',
+            'embedding': out / 'flutter_embedding_release.jar',
+            'target_gen_snapshot': out / 'clang_x64/gen_snapshot',
+        }
+        require(expected == {role: sha256(path) for role, path in sources.items()},
+                f'{abi} build outputs changed since successful build')
+    snapshot = build_dir / 'android_release_arm64' / hosts.GEN_SNAPSHOT_BUILD[host][1]
+    require(identity.get('output_sha256', {}).get('gen_snapshot') == sha256(snapshot),
+            'primary gen_snapshot changed since successful build')
     manifest = {key: identity[key] for key in (
         'flutter_version', 'engine_commit', 'engine_stamp', 'build_id', 'built_at',
         'builder_repo_commit', 'depot_tools_rev', 'patches')}
     pending = {'snapshot': 'pending', 'device': 'pending', 'device_reason': None}
-    manifest.update(schema=2, files=[], verify=dict(pending), **capabilities(manifest['patches']))
-    engine_jar = directory / 'libflutter-arm64_v8a-release.jar'
-    member = 'lib/arm64-v8a/libflutter.so'
-    info = zipfile.ZipInfo(member, (1980, 1, 1, 0, 0, 0))
-    info.external_attr = 0o100755 << 16
-    info.compress_type = zipfile.ZIP_STORED
-    with zipfile.ZipFile(engine_jar, 'w') as archive:
-        archive.writestr(info, engine.read_bytes())
+    manifest.update(schema=3, files=[], verify=dict(pending), **capabilities(manifest['patches']))
+    for abi, target in abi_targets.items():
+        spec = ANDROID_ABIS[abi]
+        engine = build_dir / f'android_release_{target}' / 'lib.stripped/libflutter.so'
+        engine_jar = directory / spec['jar']
+        info = zipfile.ZipInfo(spec['member'], (1980, 1, 1, 0, 0, 0))
+        info.external_attr = 0o100755 << 16
+        info.compress_type = zipfile.ZIP_STORED
+        with zipfile.ZipFile(engine_jar, 'w') as archive:
+            archive.writestr(info, engine.read_bytes())
+        path = engine_jar
+        manifest['files'].append({
+            'role': 'engine', 'abi': abi, 'name': path.name,
+            'size': path.stat().st_size, 'sha256': sha256(path),
+            'maven': f'io.flutter:{spec["maven"]}:1.0.0-{manifest["engine_stamp"]}',
+            'contents': [{'name': spec['member'], 'sha256': sha256(engine), 'size': engine.stat().st_size}],
+        })
+        target_snapshot = build_dir / f'android_release_{target}' / 'clang_x64/gen_snapshot'
+        target_name = hosts.target_gen_snapshot_name(host, abi)
+        shutil.copyfile(target_snapshot, directory / target_name)
+        (directory / target_name).chmod(0o755)
+        manifest['files'].append({
+            'role': 'target_gen_snapshot', 'target_abi': abi, 'name': target_name,
+            'size': (directory / target_name).stat().st_size,
+            'sha256': sha256(directory / target_name),
+            'host_os': 'linux', 'host_arch': 'x64', 'verify': dict(pending),
+            'built_at': manifest['built_at'],
+            'builder_repo_commit': manifest['builder_repo_commit'],
+        })
+    embedding = build_dir / 'android_release_arm64' / 'flutter_embedding_release.jar'
     shutil.copyfile(embedding, directory / 'flutter_embedding_release.jar')
     snapshot_name = hosts.gen_snapshot_name(host)
     shutil.copyfile(snapshot, directory / snapshot_name)
     (directory / snapshot_name).chmod(0o755)
     for role, name in (
-        ('engine', engine_jar.name), ('embedding', 'flutter_embedding_release.jar'),
-        ('gen_snapshot', snapshot_name)):
+        ('embedding', 'flutter_embedding_release.jar'), ('gen_snapshot', snapshot_name)):
         path = directory / name
         record = {'role': role, 'name': name, 'size': path.stat().st_size, 'sha256': sha256(path)}
-        if role == 'engine':
-            record.update(abi='arm64-v8a',
-                          maven=f'io.flutter:arm64_v8a_release:1.0.0-{manifest["engine_stamp"]}',
-                          contents=[{'name': member, 'sha256': sha256(engine), 'size': engine.stat().st_size}])
-        elif role == 'embedding':
+        if role == 'embedding':
             record['maven'] = f'io.flutter:flutter_embedding_release:1.0.0-{manifest["engine_stamp"]}'
         else:
             host_os, host_arch = hosts.split(host)

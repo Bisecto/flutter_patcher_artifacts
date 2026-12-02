@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 source "$(dirname -- "$0")/common.sh"
-[[ $# -ge 1 ]] || die 'usage: build.sh <flutter-version> [arm64-v8a] [--out <directory>]'
+[[ $# -ge 1 ]] || die 'usage: build.sh <flutter-version> [--out <directory>]'
 VERSION=$1
 shift
-ABI=arm64-v8a
-if [[ $# -gt 0 && $1 != --out ]]; then ABI=$1; shift; fi
 OUTPUT=''
 if [[ $# -gt 0 ]]; then
   [[ $# == 2 && $1 == --out ]] || die 'only --out <directory> is accepted'
@@ -12,7 +10,6 @@ if [[ $# -gt 0 ]]; then
 fi
 assert_host
 assert_version "$VERSION"
-assert_abi "$ABI"
 assert_clean_builder
 require_commands python3 git flock zstd tee
 [[ -x /usr/bin/time ]] || die 'GNU time is required'
@@ -49,12 +46,12 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-printf 'Build %s: Flutter %s, ABI %s, builder %s\n' "$RUN_ID" "$VERSION" "$ABI" "$(git -C "$BUILDER_REPO" rev-parse HEAD)"
+printf 'Build %s: Flutter %s, ABIs armeabi-v7a and arm64-v8a, builder %s\n' "$RUN_ID" "$VERSION" "$(git -C "$BUILDER_REPO" rev-parse HEAD)"
 date -u +%FT%TZ
 bash "$BUILDER_REPO/engine/scripts/resolve_engine.sh" "$VERSION" > "$RUN/resolved.json"
 COMMIT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["engine_commit"])' "$RUN/resolved.json")
 /usr/bin/time -v -o "$RUN/sync.time" bash "$BUILDER_REPO/engine/scripts/fetch_engine.sh" "$COMMIT"
-/usr/bin/time -v -o "$RUN/build.time" bash "$BUILDER_REPO/engine/scripts/build_android.sh" "$ABI" "$RUN/resolved.json" "$RUN/identity.json"
+/usr/bin/time -v -o "$RUN/build.time" bash "$BUILDER_REPO/engine/scripts/build_android.sh" "$RUN/resolved.json" "$RUN/identity.json"
 bash "$BUILDER_REPO/engine/scripts/package.sh" "$RUN/identity.json" "$OUTPUT"
 bash "$BUILDER_REPO/engine/scripts/verify_pair.sh" "$OUTPUT" "$ENGINE_CACHE/flutter-$VERSION"
 cp "$OUTPUT/engine.manifest.json" "$RUN/manifest.build.json"

@@ -22,11 +22,6 @@ on:
         description: Publish as a new draft release for review (never changes an existing one)
         type: boolean
         default: false
-      abi:
-        description: Android ABI (only arm64-v8a is supported)
-        required: false
-        default: arm64-v8a
-        type: string
 
 permissions:
   contents: read
@@ -47,14 +42,12 @@ jobs:
       - id: select
         env:
           REQUESTED_VERSION: ${{ inputs.flutter_version }}
-          REQUESTED_ABI: ${{ inputs.abi }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, re
           versions = pathlib.Path('supported_versions.txt').read_text().splitlines()
           assert versions and len(versions) == len(set(versions))
           assert all(re.fullmatch(r'\d+\.\d+\.\d+', v) for v in versions)
-          assert os.environ['REQUESTED_ABI'] == 'arm64-v8a', 'Unsupported ABI'
           requested = os.environ['REQUESTED_VERSION']
           selected = versions if requested == 'all' else [v.strip() for v in requested.split(',')]
           assert len(selected) == len(set(selected)), 'Duplicate Flutter version'
@@ -74,7 +67,6 @@ jobs:
     env:
       FLUTTER_PATCHER_ENGINE_HOME: ${{ vars.ENGINE_WORK_DIR }}
       FLUTTER_VERSION: ${{ matrix.flutter_version }}
-      ABI: ${{ inputs.abi }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -86,7 +78,7 @@ jobs:
         run: |
           output="$RUNNER_TEMP/engine-release-$FLUTTER_VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           echo "release_dir=$output" >> "$GITHUB_OUTPUT"
-          bash engine/scripts/build.sh "$FLUTTER_VERSION" "$ABI" --out "$output"
+          bash engine/scripts/build.sh "$FLUTTER_VERSION" --out "$output"
       - name: Preserve the primary release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -29,7 +29,7 @@ assert_version() {
   [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid Flutter stable version'
   grep -Fxq "$1" "$BUILDER_REPO/supported_versions.txt" || die "unsupported Flutter version: $1"
 }
-assert_abi() { [[ $1 == arm64-v8a ]] || die 'only arm64-v8a is supported'; }
+assert_abi() { [[ $1 == arm64-v8a || $1 == armeabi-v7a ]] || die "unsupported Android ABI: $1"; }
 assert_clean_builder() {
   [[ -z $(git -C "$BUILDER_REPO" status --porcelain) ]] || die 'builder repository is dirty'
 }
