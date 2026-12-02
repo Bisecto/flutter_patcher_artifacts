@@ -28,10 +28,8 @@ from source_state import check_clean, patches as patch_records
 REPO = Path(__file__).resolve().parents[2]
 DEPOT_REMOTE = 'https://chromium.googlesource.com/chromium/tools/depot_tools.git'
 FLUTTER_REMOTE = 'https://github.com/flutter/flutter.git'
-# Fixed recipe shared with build_android.sh; no overrides.
-GN_ARGS = ['--android', '--android-cpu', 'arm64', '--runtime-mode', 'release',
-           '--no-prebuilt-dart-sdk', '--dart-dynamic-modules']
-OUT = 'out/android_release_arm64'
+# Fixed recipe shared with build_android.sh; each ABI has an isolated GN dir.
+TARGETS = {'armeabi-v7a': 'arm', 'arm64-v8a': 'arm64'}
 VS_VERSIONS = (('18', '2026'), ('2022', '2022'))
 VS_PRODUCTS = ('Enterprise', 'Professional', 'Community', 'Preview', 'Insiders', 'BuildTools')
 
@@ -297,20 +295,24 @@ class Pipeline:
                 require(target.exists(), f'missing {target}')
                 (directory / name).symlink_to(target)
 
-    def build_snapshot(self, jobs):
+    def build_snapshot(self, abi, jobs):
+        require(abi in TARGETS, f'unsupported Android ABI: {abi}')
+        target_cpu = TARGETS[abi]
         target, output = hosts.GEN_SNAPSHOT_BUILD[self.host]
+        out = f'out/android_release_{target_cpu}'
         if self.windows:
             self.check_windows_sdk()
         elif self.host.startswith('macos-'):
             self.link_xcode(('MacOSX',))
-        self.run(self.python(), self.src / 'flutter/tools/gn', *GN_ARGS, cwd=self.src)
-        args = (self.src / OUT / 'args.gn').read_text()
+        self.run(self.python(), self.src / 'flutter/tools/gn', '--android', '--android-cpu', target_cpu,
+                 '--runtime-mode', 'release', '--no-prebuilt-dart-sdk', '--dart-dynamic-modules', cwd=self.src)
+        args = (self.src / out / 'args.gn').read_text()
         require(re.search(r'^dart_dynamic_modules = true$', args, re.M), 'dart_dynamic_modules is not true')
         # DEPS places ninja at the checkout root (third_party/ninja), beside .gclient.
         ninja = self.engine / 'third_party/ninja' / hosts.exe(self.host, 'ninja')
         require(ninja.is_file(), f'ninja missing from the DEPS checkout: {ninja}')
-        self.run(ninja, '-C', self.src / OUT, '-j', jobs, target, cwd=self.src)
-        binary = self.src / OUT / output
+        self.run(ninja, '-C', self.src / out, '-j', jobs, target, cwd=self.src)
+        binary = self.src / out / output
         require(binary.is_file() and binary.stat().st_size > 0, f'build artifact missing: {output}')
         version = self.run(binary, '--version', capture=True)
         require('Dart' in version, 'gen_snapshot --version failed')
@@ -333,12 +335,14 @@ class Pipeline:
                  '--packages', work / 'package_config.json', '--output-dill', work / 'main.dill', work / 'main.dart')
         require((work / 'main.dill').stat().st_size > 0, 'minimal kernel not produced')
 
-    def compile_fixture(self, sdk, gen_snapshot, work):
+    def compile_fixture(self, sdk, gen_snapshot, work, abi='arm64-v8a'):
         """The minimal AOT snapshot used by verify_pair.sh, compiled with `gen_snapshot`."""
         self.compile_kernel(sdk, work, 'android')
         self.run(gen_snapshot, '--snapshot_kind=app-aot-elf', f'--elf={work / "libapp.so"}', work / 'main.dill')
+        expected = 40 if abi == 'armeabi-v7a' else 183
+        elf_class = 1 if abi == 'armeabi-v7a' else 2
         with (work / 'libapp.so').open('rb') as stream:
-            elf_machine(stream.read(20), 183, 'minimal AOT snapshot')
+            elf_machine(stream.read(20), expected, 'minimal AOT snapshot', elf_class)
 
     def build(self, version, out, jobs):
         out = Path(out).resolve()
@@ -349,25 +353,36 @@ class Pipeline:
         resolved = self.resolve(version)
         self.fetch(resolved['engine_commit'])
         applied = self.apply_patches()
-        binary = self.build_snapshot(jobs)
+        binaries = {abi: self.build_snapshot(abi, jobs) for abi in TARGETS}
         require(self.current_patches() == applied, 'source patch changed during build')
         require(self.git(REPO, 'rev-parse', 'HEAD') == builder_commit and not self.git(REPO, 'status', '--porcelain'),
                 'builder repository changed during build')
         sdk = Path(resolved['flutter_sdk'])
         self.sdk_ready(sdk)
-        self.compile_fixture(sdk, binary, self.run_dir / 'verify')
+        for abi, binary in binaries.items():
+            self.compile_fixture(sdk, binary, self.run_dir / f'verify-{abi}', abi)
         out.mkdir(parents=True, exist_ok=True)
         name = hosts.gen_snapshot_name(self.host)
-        shutil.copyfile(binary, out / name)
+        shutil.copyfile(binaries['arm64-v8a'], out / name)
+        target_files = []
+        for abi, binary in binaries.items():
+            target_name = hosts.target_gen_snapshot_name(self.host, abi)
+            shutil.copyfile(binary, out / target_name)
+            target_files.append({'name': target_name, 'target_abi': abi,
+                                 'size': (out / target_name).stat().st_size,
+                                 'sha256': sha256(out / target_name)})
         host_os, host_arch = hosts.split(self.host)
         bundle = {
-            'schema': 1, 'kind': 'host_snapshot', 'host_os': host_os, 'host_arch': host_arch,
+            'schema': 2, 'kind': 'host_snapshot', 'host_os': host_os, 'host_arch': host_arch,
             'flutter_version': version, 'engine_commit': resolved['engine_commit'],
             'engine_stamp': resolved['engine_stamp'], 'builder_repo_commit': builder_commit,
             'depot_tools_rev': (REPO / 'DEPOT_TOOLS_REV').read_text().strip(),
             'patches': patch_records(REPO), 'host_patches': self.host_patch_records(),
             'built_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             'file': {'name': name, 'size': (out / name).stat().st_size, 'sha256': sha256(out / name)},
+            'target_files': target_files,
+            'target_verify': {abi: {'snapshot': 'passed', 'device': 'pending', 'device_reason': None}
+                              for abi in TARGETS},
             'verify': {'snapshot': 'passed'}, 'toolchain': self.toolchain, 'run': self.run_dir.name,
         }
         write_json(out / 'host.manifest.json', bundle)
@@ -385,10 +400,13 @@ class Pipeline:
         sdk = Path(self.resolve(manifest['flutter_version'])['flutter_sdk'])
         self.sdk_ready(sdk)
         work = self.run_dir / 'pair'
-        binary = release / hosts.gen_snapshot_name(host)
-        if not self.windows:
-            binary.chmod(0o755)  # release assets are copied without mode bits
-        self.compile_fixture(sdk, binary, work)
+        work.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / 'engine/fixtures/pair/main.dart', work / 'main.dart')
+        for abi in TARGETS:
+            binary = release / hosts.target_gen_snapshot_name(host, abi)
+            if not self.windows:
+                binary.chmod(0o755)  # release assets are copied without mode bits
+            self.compile_fixture(sdk, binary, work / abi, abi)
         import pair_device
         pair_device.verify(release, sdk, work)
 
