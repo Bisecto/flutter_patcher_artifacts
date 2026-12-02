@@ -24,6 +24,13 @@ import zipfile
 
 import hosts
 
+ANDROID_ABIS = {
+    'armeabi-v7a': {'jar': 'libflutter-armeabi_v7a-release.jar', 'maven': 'armeabi_v7a_release',
+                    'member': 'lib/armeabi-v7a/libflutter.so', 'elf_class': 1, 'machine': 40},
+    'arm64-v8a': {'jar': 'libflutter-arm64_v8a-release.jar', 'maven': 'arm64_v8a_release',
+                  'member': 'lib/arm64-v8a/libflutter.so', 'elf_class': 2, 'machine': 183},
+}
+
 
 class InvalidArtifact(ValueError):
     pass
@@ -74,9 +81,9 @@ def timestamp(value):
     datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
 
 
-def elf_machine(data, expected, name):
+def elf_machine(data, expected, name, elf_class=2):
     require(len(data) >= 20 and data[:4] == b'\x7fELF', f'{name}: not ELF')
-    require(data[4:6] == b'\x02\x01', f'{name}: expected ELF64 little endian')
+    require(data[4:6] == bytes((elf_class, 1)), f'{name}: wrong ELF class or byte order')
     require(struct.unpack_from('<H', data, 18)[0] == expected,
             f'{name}: wrong ELF architecture')
 
@@ -180,27 +187,26 @@ def check_snapshot_record(directory, record, schema, seen_hosts):
 
 
 def check_jar_record(directory, record, role, engine_stamp):
-    expected = {
-        'engine': 'libflutter-arm64_v8a-release.jar',
-        'embedding': 'flutter_embedding_release.jar',
-    }
-    require(record.get('name') == expected[role], f'{role}: invalid name')
+    abi = record.get('abi') if role == 'engine' else None
+    spec = ANDROID_ABIS.get(abi) if role == 'engine' else None
+    require(role != 'engine' or spec is not None, 'engine: unsupported ABI')
+    expected_name = spec['jar'] if spec else 'flutter_embedding_release.jar'
+    require(record.get('name') == expected_name, f'{role}: invalid name')
     path = directory / record['name']
     require(path.is_file() and not path.is_symlink(), f'{role}: artifact missing')
     require(type(record.get('size')) is int and record['size'] > 0
             and path.stat().st_size == record['size'], f'{role}: size mismatch')
     require(hex_value(record.get('sha256'), 64)
             and sha256(path) == record['sha256'], f'{role}: SHA-256 mismatch')
-    artifact_id = 'arm64_v8a_release' if role == 'engine' else 'flutter_embedding_release'
+    artifact_id = spec['maven'] if spec else 'flutter_embedding_release'
     require(record.get('maven') == f'io.flutter:{artifact_id}:1.0.0-{engine_stamp}',
             f'{role}: Maven coordinate mismatch')
     if role == 'engine':
-        require(record.get('abi') == 'arm64-v8a', 'engine: unsupported ABI')
         with zipfile.ZipFile(path) as archive:
-            member = 'lib/arm64-v8a/libflutter.so'
+            member = spec['member']
             require(archive.namelist() == [member], 'unexpected engine jar entries')
             data = archive.read(member)
-            elf_machine(data, 183, member)
+            elf_machine(data, spec['machine'], member, spec['elf_class'])
             require(record.get('contents') == [{
                 'name': member, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)
             }], 'libflutter.so content metadata mismatch')
@@ -216,7 +222,7 @@ def validate(directory, publishable=False):
     manifest = read_json(directory / 'engine.manifest.json')
     require(isinstance(manifest, dict), 'manifest must be a JSON object')
     schema = manifest.get('schema')
-    require(type(schema) is int and schema in (1, 2), 'unsupported manifest schema')
+    require(type(schema) is int and schema in (1, 2, 3), 'unsupported manifest schema')
     require(re.fullmatch(r'\d+\.\d+\.\d+', manifest.get('flutter_version', '')),
             'invalid Flutter stable version')
     for key in ('engine_commit', 'builder_repo_commit', 'depot_tools_rev'):
@@ -234,17 +240,25 @@ def validate(directory, publishable=False):
     if schema == 1:
         require(len(files) == 3, 'expected three artifacts')
     seen = set()
+    engine_abis = set()
     snapshot_hosts = []
     for record in files:
         require(isinstance(record, dict), 'invalid file record')
         role = record.get('role')
         if role == 'gen_snapshot':
             check_snapshot_record(directory, record, schema, snapshot_hosts)
+        elif role == 'engine':
+            abi = record.get('abi')
+            require(abi in ANDROID_ABIS and abi not in engine_abis, 'missing/duplicate engine ABI')
+            engine_abis.add(abi)
+            check_jar_record(directory, record, role, manifest['engine_stamp'])
         else:
             require(role in ('engine', 'embedding') and role not in seen, 'missing/duplicate artifact role')
             seen.add(role)
             check_jar_record(directory, record, role, manifest['engine_stamp'])
-    require(seen == {'engine', 'embedding'}, 'missing engine or embedding artifact')
+    require(seen == {'embedding'}, 'missing embedding artifact')
+    require(engine_abis == ({'arm64-v8a'} if schema in (1, 2) else set(ANDROID_ABIS)),
+            'missing/unsupported engine ABI set')
     require(hosts.PRIMARY in snapshot_hosts, 'missing primary gen_snapshot')
     verify = manifest.get('verify')
     check_verify(verify)
