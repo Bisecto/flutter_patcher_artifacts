@@ -186,6 +186,30 @@ def check_snapshot_record(directory, record, schema, seen_hosts):
     check_host_file(directory, record, host)
 
 
+def check_target_snapshot_record(directory, record, seen):
+    abi = record.get('target_abi')
+    require(abi in ANDROID_ABIS, f'invalid target gen_snapshot ABI: {abi}')
+    host = host_of(record)
+    key = (abi, host)
+    require(key not in seen, f'duplicate target gen_snapshot: {abi}/{host}')
+    seen.add(key)
+    require(record.get('name') == hosts.target_gen_snapshot_name(host, abi),
+            f'{abi}/{host}: invalid target gen_snapshot name')
+    path = directory / record['name']
+    require(path.is_file() and not path.is_symlink(), f'{abi}/{host}: target gen_snapshot missing')
+    require(type(record.get('size')) is int and record['size'] > 0
+            and path.stat().st_size == record['size'], f'{abi}/{host}: target gen_snapshot size mismatch')
+    require(hex_value(record.get('sha256'), 64) and sha256(path) == record['sha256'],
+            f'{abi}/{host}: target gen_snapshot SHA-256 mismatch')
+    with path.open('rb') as stream:
+        require(hosts.is_native_executable(host, stream.read(64)),
+                f'{abi}/{host}: target gen_snapshot is not a host executable')
+    check_verify(record.get('verify'), f'{abi}/{host} target gen_snapshot verify')
+    timestamp(record.get('built_at'))
+    require(hex_value(record.get('builder_repo_commit'), 40),
+            f'{abi}/{host}: invalid builder commit')
+
+
 def check_jar_record(directory, record, role, engine_stamp):
     abi = record.get('abi') if role == 'engine' else None
     spec = ANDROID_ABIS.get(abi) if role == 'engine' else None
@@ -241,12 +265,16 @@ def validate(directory, publishable=False):
         require(len(files) == 3, 'expected three artifacts')
     seen = set()
     engine_abis = set()
+    target_snapshots = set()
     snapshot_hosts = []
     for record in files:
         require(isinstance(record, dict), 'invalid file record')
         role = record.get('role')
         if role == 'gen_snapshot':
             check_snapshot_record(directory, record, schema, snapshot_hosts)
+        elif role == 'target_gen_snapshot':
+            require(schema == 3, 'target gen_snapshot requires schema 3')
+            check_target_snapshot_record(directory, record, target_snapshots)
         elif role == 'engine':
             abi = record.get('abi')
             require(abi in ANDROID_ABIS and abi not in engine_abis, 'missing/duplicate engine ABI')
@@ -259,6 +287,9 @@ def validate(directory, publishable=False):
     require(seen == {'embedding'}, 'missing embedding artifact')
     require(engine_abis == ({'arm64-v8a'} if schema in (1, 2) else set(ANDROID_ABIS)),
             'missing/unsupported engine ABI set')
+    if schema == 3:
+        require({(abi, hosts.PRIMARY) for abi in ANDROID_ABIS} <= target_snapshots,
+                'missing primary-host target gen_snapshot for an Android ABI')
     require(hosts.PRIMARY in snapshot_hosts, 'missing primary gen_snapshot')
     verify = manifest.get('verify')
     check_verify(verify)
@@ -271,6 +302,9 @@ def validate(directory, publishable=False):
         for record in files:
             if record['role'] == 'gen_snapshot' and schema == 2:
                 require(verified(record['verify']), f'{host_of(record)}: gen_snapshot verification pending')
+            if record['role'] == 'target_gen_snapshot':
+                require(verified(record['verify']),
+                        f"{record['target_abi']}/{host_of(record)}: target gen_snapshot verification pending")
         log = directory / 'build.log.zst'
         require(log.is_file() and log.stat().st_size > 0, 'missing compressed build log')
     return manifest
