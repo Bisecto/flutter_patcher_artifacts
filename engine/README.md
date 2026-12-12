@@ -4,14 +4,14 @@
 
 `gen_snapshot` is a host-native tool, so each supported build host needs its own
 binary from the same patched engine source. The release carries one
-`libflutter.so`/embedding jar pair and one `gen_snapshot` per host under a single
-`build_id` (manifest schema 2, below).
+`libflutter.so`/embedding jar pair for each Android ABI and one AOT compiler per
+ABI and build host under a single `build_id` (manifest schema 3, below).
 
 | Host | Role | Asset | Pipeline |
 |---|---|---|---|
-| linux-x64 | primary: engine, embedding jar, `gen_snapshot` | `gen_snapshot-linux-x64` | `engine/scripts/build.sh` (bash) |
-| windows-x64 | secondary: `gen_snapshot` only | `gen_snapshot-windows-x64.exe` | `engine/scripts/host_snapshot.py` |
-| macos-arm64 | secondary, implemented but no runner or acceptance yet | `gen_snapshot-darwin-arm64` | `engine/scripts/host_snapshot.py` |
+| linux-x64 | primary: both engines, embedding jar, AOT compilers | `gen_snapshot-<abi>-linux-x64` | `engine/scripts/build.sh` (bash) |
+| windows-x64 | secondary: AOT compilers only | `gen_snapshot-<abi>-windows-x64.exe` | `engine/scripts/host_snapshot.py` |
+| macos-arm64 | secondary, implemented but no runner or acceptance yet | `gen_snapshot-<abi>-darwin-arm64` | `engine/scripts/host_snapshot.py` |
 | macos-arm64 | iOS engine: `Flutter.xcframework`, iOS `gen_snapshot` | `engine-ios.manifest.json` | `engine/scripts/ios_engine.py` |
 
 Secondary hosts never build `libflutter.so`; their `gen_snapshot` is bound to the
@@ -23,14 +23,14 @@ stock Flutter SDK pairs a Linux-built engine with a Windows-built
 
 ## Primary host (linux-x64)
 
-Maintainer build environment: Linux x86_64, Android arm64-v8a release target;
+Maintainer build environment: Linux x86_64, Android armeabi-v7a and arm64-v8a release targets;
 Git, Python 3, pinned depot_tools, GN/Ninja, flock, zstd, GNU time, and the Flutter
 engine's system prerequisites. `DEPOT_TOOLS_REV` is fixed at repository root.
 Use a dedicated managed directory, never a user's Flutter SDK or application.
 
 The build workflow invokes `engine/scripts/build.sh`, which resolves the engine,
-fetches dependencies, verifies and applies patches, builds fixed targets, packages
-the artifacts, then verifies the engine/gen_snapshot pair. Both are bound by one
+fetches dependencies, verifies and applies patches, builds both fixed ABI targets, packages
+the artifacts, then verifies each engine/AOT compiler pair. They are bound by one
 `build_id` in `engine.manifest.json`. The embedding jar is copied unchanged.
 
 ## iOS engine (macos-arm64)
@@ -58,9 +58,9 @@ for hosts that only add a `gen_snapshot`. Same managed layout under `FLUTTER_PAT
 (`cache/depot_tools`, `cache/engine`, `cache/flutter-<version>`, `runs/<id>`), same
 pinned depot_tools, same GN recipe (`--android --android-cpu arm64 --runtime-mode
 release --no-prebuilt-dart-sdk --dart-dynamic-modules`), same patch bookkeeping
-(`cache/applied.patch`). Only the Ninja target differs: Windows builds
-`flutter:gen_snapshot`, which copies the host-toolchain binary to
-`out/android_release_arm64/gen_snapshot/gen_snapshot.exe`.
+(`cache/applied.patch`). Each host builds both ABI-specific compilers in isolated
+GN output directories. Windows builds `flutter:gen_snapshot`, which copies the
+host-toolchain binary into each output directory.
 
 ```text
 python engine/scripts/host_snapshot.py fetch  3.47.2                 # checkout only
@@ -70,11 +70,10 @@ python engine/scripts/host_snapshot.py attach <release> <bundle>     # merge; de
 
 `build` writes a bundle: the binary plus `host.manifest.json` (`kind:
 host_snapshot`), whose `verify.snapshot` is set only after the bundle's own
-`gen_snapshot` compiled the pairing fixture to an arm64 ELF with the managed
-stock SDK. `attach` copies the binary into a release, appends its record, and
-runs `pair_device.py` on the attaching host: the fixture snapshot compiled by the
-new `gen_snapshot` is installed with the primary `libflutter.so` on a connected
-device, or recorded `device: skipped / no_android_device`.
+both target compilers compiled the pairing fixture to the matching ARM ELF with
+the managed stock SDK. `attach` copies them into a release, appends their
+records, and runs `pair_device.py` on the attaching host. It pairs each ABI the
+connected device supports; unsupported ABIs are explicitly recorded as skipped.
 
 Windows prerequisites, checked by `install_runner.ps1` and the pipeline itself:
 
@@ -99,9 +98,9 @@ Disk footprint (Windows, 3.47.2): engine checkout with `--no-history` about
 20 GB, build output about 2 GB, managed stock SDK with Android cache about 1 GB.
 Everything lives under `FLUTTER_PATCHER_ENGINE_HOME`; deleting that directory removes all of it.
 
-## Manifest schema 2
+## Manifest schema 3
 
-`engine.manifest.json` schema 2 differs from schema 1 only in `files`:
+`engine.manifest.json` schema 3 includes:
 
 - `gen_snapshot` records may appear once per host, keyed by `host_os`
   (`linux`, `windows`, `macos`) and `host_arch` (`x64`, `arm64`); the name is
@@ -109,11 +108,14 @@ Everything lives under `FLUTTER_PATCHER_ENGINE_HOME`; deleting that directory re
 - every `gen_snapshot` record carries its own `verify` (`snapshot`, `device`,
   `device_reason`), `built_at`, `builder_repo_commit` and an optional
   `toolchain` map of strings.
+- one `engine` row for each of `arm64-v8a` and `armeabi-v7a`.
+- one `target_gen_snapshot` row per ABI and build host, with independent
+  verification status.
 - the release-level `verify` keeps its schema 1 meaning: the primary host's
   pairing result.
 
-`artifacts.py validate --publishable` requires every host record to have passed
-or skipped device verification. Schema 1 releases remain valid input to
+`artifacts.py validate --publishable` requires every host/ABI compiler record to
+have passed or skipped device verification. Schema 1 and 2 releases remain valid input to
 `validate` and to `attach`, which upgrades them in place (same `build_id`, same
 bytes for the existing assets). The CLI reads both schemas, downloads only the
 record for its own host, and caches engine artifacts per host.

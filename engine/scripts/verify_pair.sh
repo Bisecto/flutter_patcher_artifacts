@@ -27,7 +27,13 @@ printf '{"configVersion":2,"packages":[]}\n' > "$WORK/package_config.json"
   --packages "$WORK/package_config.json" --output-dill "$WORK/main.dill" "$WORK/main.dart"
 [[ -s $WORK/main.dill ]] || die 'minimal kernel not produced'
 "$RELEASE/$GEN_SNAPSHOT" --version
-"$RELEASE/$GEN_SNAPSHOT" --snapshot_kind=app-aot-elf --elf="$WORK/libapp.so" "$WORK/main.dill"
-[[ -s $WORK/libapp.so ]] || die 'minimal AOT snapshot not produced'
+for ABI in armeabi-v7a arm64-v8a; do
+  TARGET_SNAPSHOT=$(PYTHONPATH="$BUILDER_REPO/engine/scripts" python3 -c 'import sys,hosts; print(hosts.target_gen_snapshot_name(hosts.PRIMARY, sys.argv[1]))' "$ABI")
+  mkdir -p "$WORK/$ABI"
+  "$RELEASE/$TARGET_SNAPSHOT" --version
+  "$RELEASE/$TARGET_SNAPSHOT" --snapshot_kind=app-aot-elf --elf="$WORK/$ABI/libapp.so" "$WORK/main.dill"
+  [[ -s $WORK/$ABI/libapp.so ]] || die "$ABI minimal AOT snapshot not produced"
+  PYTHONPATH="$BUILDER_REPO/engine/scripts" python3 -c 'import sys; from pathlib import Path; import artifacts; abi,path=sys.argv[1],Path(sys.argv[2]); spec=artifacts.ANDROID_ABIS[abi]; artifacts.elf_machine(path.read_bytes()[:20], spec["machine"], abi + " AOT snapshot", spec["elf_class"])' "$ABI" "$WORK/$ABI/libapp.so"
+done
 python3 "$BUILDER_REPO/engine/scripts/pair_device.py" "$RELEASE" "$SDK" "$WORK"
 python3 "$BUILDER_REPO/engine/scripts/artifacts.py" validate "$RELEASE"

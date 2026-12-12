@@ -78,6 +78,13 @@ def gen_snapshot_name(host):
     return exe(host, f'gen_snapshot-{asset_host(host)}')
 
 
+def target_gen_snapshot_name(host, abi):
+    """AOT compiler for one Android ABI, executable on [host]."""
+    if abi not in ('armeabi-v7a', 'arm64-v8a'):
+        raise HostError(f'invalid Android ABI: {abi!r}')
+    return exe(host, f'gen_snapshot-{abi}-{asset_host(host)}')
+
+
 def gen_snapshot_install(host):
     """SDK-relative path where `flutter build apk` loads the AOT compiler."""
     return f'bin/cache/artifacts/engine/android-arm64-release/{toolchain_dir(host)}/{exe(host, "gen_snapshot")}'

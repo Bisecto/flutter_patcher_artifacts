@@ -51,17 +51,27 @@ def record_build(repo, engine, resolved, output):
     identity = read_json(resolved)
     require(not git(repo, 'status', '--porcelain'), 'dirty builder repository')
     require(git(engine, 'rev-parse', 'HEAD') == identity['engine_commit'], 'engine commit mismatch')
-    out = engine / 'engine/src/out/android_release_arm64'
+    outputs = {}
+    for abi, target in (('armeabi-v7a', 'arm'), ('arm64-v8a', 'arm64')):
+        out = engine / f'engine/src/out/android_release_{target}'
+        outputs[abi] = {
+            'engine': sha256(out / 'lib.stripped/libflutter.so'),
+            'embedding': sha256(out / 'flutter_embedding_release.jar'),
+            'target_gen_snapshot': sha256(out / 'clang_x64/gen_snapshot'),
+        }
+    primary = engine / 'engine/src/out/android_release_arm64'
     identity.update(
         schema=1, builder_repo_commit=git(repo, 'rev-parse', 'HEAD'),
         depot_tools_rev=(repo / 'DEPOT_TOOLS_REV').read_text().strip(),
         build_id=str(uuid.uuid4()),
         built_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         patches=patches(repo), build_completed=True,
-        output_sha256={role: sha256(out / path) for role, path in (
-            ('engine', 'lib.stripped/libflutter.so'),
-            ('embedding', 'flutter_embedding_release.jar'),
-            ('gen_snapshot', 'clang_x64/gen_snapshot'))})
+        output_sha256={
+            'engine': outputs['arm64-v8a']['engine'],
+            'embedding': outputs['arm64-v8a']['embedding'],
+            'gen_snapshot': sha256(primary / 'clang_x64/gen_snapshot'),
+            'by_abi': outputs,
+        })
     write_json(output, identity)
 
 

@@ -62,17 +62,26 @@ class RecordResultTests(AttachTests):
             with self.assertRaisesRegex(ValueError, 'pair only on linux-x64'):
                 pair_device.verify(self.release, self.root / 'sdk', work)
 
-    def test_no_device_is_recorded_as_skipped_for_current_host(self):
+    def test_verify_refuses_schema_2_on_secondary_host(self):
         artifacts.attach(self.release, self.bundle)
         work = self.root / 'work'
         work.mkdir()
         (work / 'libapp.so').write_bytes(elf(183))
-        with patch.object(hosts, 'current', return_value='windows-x64'), \
+        with patch.object(hosts, 'current', return_value='windows-x64'):
+            with self.assertRaisesRegex(ValueError, 'schema 2 releases pair only on linux-x64'):
+                pair_device.verify(self.release, self.root / 'sdk', work)
+
+    def test_no_device_is_recorded_as_skipped_for_primary_host(self):
+        artifacts.attach(self.release, self.bundle)
+        work = self.root / 'work'
+        (work / 'arm64-v8a').mkdir(parents=True)
+        (work / 'arm64-v8a/libapp.so').write_bytes(elf(183))
+        with patch.object(hosts, 'current', return_value=hosts.PRIMARY), \
                 patch.object(pair_device.shutil, 'which', return_value=None):
             pair_device.verify(self.release, self.root / 'sdk', work)
         written = self.read()
-        self.assertEqual(artifacts.snapshot_record(written, 'windows-x64')['verify'], SKIPPED)
-        self.assertEqual(written['verify']['device'], 'pending')
+        self.assertEqual(artifacts.snapshot_record(written, hosts.PRIMARY)['verify'], SKIPPED)
+        self.assertEqual(written['verify'], SKIPPED)
 
 
 del AttachTests  # do not re-run the inherited suite under this module's name
